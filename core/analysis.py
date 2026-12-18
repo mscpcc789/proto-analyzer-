@@ -36,6 +36,16 @@ def _describe(it, side_idx):
     return f"{ln:g} 미만" if side_idx == 0 else f"{ln:g} 초과"
 
 
+def _short(it, side_idx):
+    """한 줄 요약용 짧은 표기: '댈러스 승', '뉴욕 핸디(+4.5)', '부산KCC-울산모비스 오버(165.5)'."""
+    m, ln, h, a = it["market"], it["line"], it["home_kr"], it["away_kr"]
+    if m == "승패":
+        return f"{h if side_idx == 0 else a} 승"
+    if m == "핸디":
+        return f"{h} 핸디({ln:+g})" if side_idx == 0 else f"{a} 핸디({-ln:+g})"
+    return f"{h}-{a} {'언더' if side_idx == 0 else '오버'}({ln:g})"
+
+
 def _expect(it):
     if it.get("mu") is None:
         return ""
@@ -69,6 +79,7 @@ def analyze(items: list[dict], now: datetime) -> pd.DataFrame:
                 "start_kst": st.isoformat() if st else "",
                 "홈": it["home_kr"], "원정": it["away_kr"], "home": it["home"], "away": it["away"],
                 "종류": it["market"], "기준점": line, "선택": side, "선택내용": _describe(it, k),
+                "요약": _short(it, k),
                 "내확률": p, "배당": odds, "배당확률": implied,
                 "엣지": None if p is None else p - implied, "EV": ev,
                 "가치경기": "" if ev is None else ("★가치" if ev > 0 else ""),

@@ -15,7 +15,7 @@ import pandas as pd
 import config
 from core import display, history, model
 from core.analysis import analyze, window
-from core.combos import build_combos, top_combos
+from core.combos import build_combos, headline, top_combos
 from core.features import FeatureBuilder, season_of
 from core.proto_input import read_today
 from core.team_map import TeamMapper
@@ -202,13 +202,19 @@ def main():
         if (df["조합EV"] <= 0).all():
             print("  ※ 이 목록의 조합 기대값이 모두 0 이하입니다 (장기적으로 손해 예상).")
     if out_rows:
-        pd.concat(out_rows).drop(columns=["key1", "key2", "pick1", "pick2"]).to_csv(
+        pd.concat(out_rows).drop(columns=["key1", "key2", "pick1", "pick2", "요약"]).to_csv(
             config.OUTPUT_DIR / f"{stamp}_조합.csv", index=False, encoding="utf-8-sig")
 
     history.record(sel, top_ev, top_p, now)
     for title, df in history.report():
         display.table(df, title)
-    print(f"\n저장: output/{stamp}.csv, output/{stamp}_조합.csv, output/history.csv, output/combo_history.csv")
+    lines = headline(top_ev, top_p, now)
+    (config.OUTPUT_DIR / f"{stamp}_추천.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"\n저장: output/{stamp}.csv, output/{stamp}_조합.csv, output/{stamp}_추천.txt, output/history.csv")
+    print("\n" + "=" * 70)
+    for ln in lines:
+        print(ln)
+    print("=" * 70)
     return 0
 
 

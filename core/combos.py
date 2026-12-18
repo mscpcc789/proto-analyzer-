@@ -39,6 +39,7 @@ def build_combos(sel: pd.DataFrame) -> tuple[pd.DataFrame, str]:
             "경기2": f"[{b['리그']}] {b['번호']}번 {b['시작(KST)']} {b['홈']} vs {b['원정']}",
             "선택2": f"[{b['종류']}] {b['선택']}({b['선택내용']})", "배당2": b["배당"], "확률2": b["내확률"],
             "합산배당": odds, "적중확률": prob, "조합EV": prob * odds - 1,
+            "요약": f"{a['리그']} {a['요약']} + {b['리그']} {b['요약']}",
             "key1": a["sel_id"], "pick1": a["선택"], "key2": b["sel_id"], "pick2": b["선택"],
         })
     return pd.DataFrame(rows), mode
@@ -50,3 +51,21 @@ def top_combos(combos: pd.DataFrame, n=config.TOP_N):
     by_ev = combos.sort_values(["조합EV", "적중확률"], ascending=False).head(n)
     by_p = combos.sort_values(["적중확률", "조합EV"], ascending=False).head(n)
     return by_ev.reset_index(drop=True), by_p.reset_index(drop=True)
+
+
+def headline(top_ev: pd.DataFrame, top_p: pd.DataFrame, now) -> list[str]:
+    """터미널 마지막과 output/날짜_추천.txt 에 들어갈 한 줄 요약."""
+    day = f"{now.month}/{now.day}"
+    if top_ev.empty:
+        return [f"{day} 추천 조합 없음 (후보 경기가 부족합니다)"]
+    fmt = lambda r: (f"{r['요약']} → 배당 {r['합산배당']:.2f}배 "
+                     f"(적중확률 {r['적중확률']:.0%}, 기대값 {r['조합EV']:+.0%})")
+    best = top_ev.iloc[0]
+    lines = [f"★ {day} 최고의 조합: {fmt(best)}"]
+    if best["조합EV"] <= 0:
+        lines.append("  ※ 기대값이 0 이하입니다. 오늘은 배당 대비 유리한 조합이 없어 참고용입니다.")
+    safe = top_p.iloc[0]
+    if safe["key1"] != best["key1"] or safe["key2"] != best["key2"] or safe["pick1"] != best["pick1"] \
+            or safe["pick2"] != best["pick2"]:
+        lines.append(f"  (적중 우선 조합: {fmt(safe)})")
+    return lines
