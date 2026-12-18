@@ -1,0 +1,162 @@
+"""피처 계산 (NBA/KBL 공통).
+
+경기 데이터 공통 형식 (DataFrame 컬럼):
+    game_id, season, date(현지 날짜 YYYY-MM-DD), home, away, home_pts, away_pts
+
+경기를 날짜순으로 하나씩 처리하면서 '경기 시작 전' 시점의 팀 상태로 피처를 만든다
+(미래 정보 누수 없음). 학습이 끝난 뒤 같은 상태로 오늘 경기의 피처도 만든다.
+
+피처 (모두 홈팀 관점):
+    elo_diff       홈 Elo + 홈어드밴티지 - 원정 Elo
+    l10_diff       최근 10경기 승률 차 (홈 - 원정)
+    home_home_wpct 홈팀의 이번 시즌 홈경기 승률
+    away_away_wpct 원정팀의 이번 시즌 원정경기 승률
+    margin_diff    이번 시즌 평균 득실마진 차 (홈 - 원정)
+    home_b2b       홈팀이 연전(전날 경기)인지 0/1
+    away_b2b       원정팀이 연전인지 0/1
+    rest_diff      휴식일 수 차 (홈 - 원정), 0~REST_CAP 로 자름
+"""
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+import config
+
+FEATURES = ["elo_diff", "l10_diff", "home_home_wpct", "away_away_wpct",
+            "margin_diff", "home_b2b", "away_b2b", "rest_diff"]
+
+
+@dataclass
+class TeamState:
+    elo: float = config.ELO_INIT
+    season: str = ""
+    last10: deque = field(default_factory=lambda: deque(maxlen=10))
+    home_w: int = 0
+    home_n: int = 0
+    away_w: int = 0
+    away_n: int = 0
+    margin_sum: float = 0.0
+    season_n: int = 0
+    total_n: int = 0
+    last_date: date | None = None
+
+
+def _shrunk_pct(w, n, k=4.0):
+    """경기 수가 적을 때 0.5 쪽으로 당겨주는 승률."""
+    return (w + 0.5 * k) / (n + k)
+
+
+class FeatureBuilder:
+    def __init__(self, league: str):
+        cfg = config.LEAGUES[league]
+        self.league = league
+        self.k = cfg["elo_k"]
+        self.hfa = cfg["elo_home_adv"]
+        self.carry = cfg["elo_season_carry"]
+        self.teams: dict[str, TeamState] = {}
+
+    # ---- 상태 관리 -------------------------------------------------------
+    def _team(self, name: str, season: str) -> TeamState:
+        t = self.teams.setdefault(name, TeamState())
+        if t.season != season:           # 새 시즌: Elo 평균 회귀 + 시즌 기록 초기화
+            if t.season:
+                t.elo = self.carry * t.elo + (1 - self.carry) * config.ELO_INIT
+            t.season = season
+            t.home_w = t.home_n = t.away_w = t.away_n = 0
+            t.margin_sum = 0.0
+            t.season_n = 0
+        return t
+
+    @staticmethod
+    def _rest(t: TeamState, d: date):
+        if t.last_date is None:
+            return config.REST_CAP, 0
+        rest = (d - t.last_date).days - 1          # 전날 경기 = 휴식 0일
+        rest = int(min(max(rest, 0), config.REST_CAP))
+        return rest, int(rest == 0)
+
+    def elo_prob(self, home: str, away: str) -> float:
+        h = self.teams.get(home, TeamState()).elo
+        a = self.teams.get(away, TeamState()).elo
+        return 1.0 / (1.0 + 10 ** (-(h + self.hfa - a) / 400.0))
+
+    # ---- 피처 ------------------------------------------------------------
+    def features_for(self, home: str, away: str, d: date, season: str) -> dict:
+        h = self._team(home, season)
+        a = self._team(away, season)
+        h_rest, h_b2b = self._rest(h, d)
+        a_rest, a_b2b = self._rest(a, d)
+        l10 = lambda t: _shrunk_pct(sum(w for w, _ in t.last10), len(t.last10))
+        mg = lambda t: t.margin_sum / (t.season_n + 3.0)   # 시즌 초반 0 쪽으로 축소
+        return {
+            "elo_diff": h.elo + self.hfa - a.elo,
+            "l10_diff": l10(h) - l10(a),
+            "home_home_wpct": _shrunk_pct(h.home_w, h.home_n),
+            "away_away_wpct": _shrunk_pct(a.away_w, a.away_n),
+            "margin_diff": mg(h) - mg(a),
+            "home_b2b": h_b2b,
+            "away_b2b": a_b2b,
+            "rest_diff": h_rest - a_rest,
+        }
+
+    def update(self, home, away, d: date, season, home_pts, away_pts):
+        h = self._team(home, season)
+        a = self._team(away, season)
+        margin = home_pts - away_pts
+        hw = 1 if margin > 0 else 0
+        # Elo (득실차 보정 포함)
+        diff = h.elo + self.hfa - a.elo
+        exp_h = 1.0 / (1.0 + 10 ** (-diff / 400.0))
+        winner_diff = diff if hw else -diff
+        mult = ((abs(margin) + 3) ** 0.8) / (7.5 + 0.006 * winner_diff)
+        delta = self.k * mult * (hw - exp_h)
+        h.elo += delta
+        a.elo -= delta
+        # 기록
+        h.last10.append((hw, margin))
+        a.last10.append((1 - hw, -margin))
+        h.home_n += 1; h.home_w += hw
+        a.away_n += 1; a.away_w += 1 - hw
+        h.margin_sum += margin; a.margin_sum -= margin
+        h.season_n += 1; a.season_n += 1
+        h.total_n += 1; a.total_n += 1
+        h.last_date = d; a.last_date = d
+
+    # ---- 일괄 처리 -------------------------------------------------------
+    def build(self, games: pd.DataFrame) -> pd.DataFrame:
+        """모든 경기를 날짜순으로 처리하며 (피처 + 결과) 학습 테이블을 만든다."""
+        g = games.sort_values(["date", "game_id"]).reset_index(drop=True)
+        rows = []
+        for r in g.itertuples(index=False):
+            d = pd.Timestamp(r.date).date()
+            f = self.features_for(r.home, r.away, d, r.season)
+            f["elo_prob"] = self.elo_prob(r.home, r.away)
+            f["min_hist"] = min(self.teams[r.home].total_n, self.teams[r.away].total_n)
+            f.update(game_id=r.game_id, season=r.season, date=r.date, home=r.home,
+                     away=r.away, home_win=int(r.home_pts > r.away_pts))
+            rows.append(f)
+            self.update(r.home, r.away, d, r.season, r.home_pts, r.away_pts)
+        return pd.DataFrame(rows)
+
+
+def season_of(league: str, d: date) -> str:
+    """날짜가 속한 시즌 라벨 (예: 2026-27). 두 리그 모두 10월에 시즌 시작."""
+    y = d.year if d.month >= 8 else d.year - 1
+    return f"{y}-{str(y + 1)[-2:]}"
+
+
+def validate_games(df: pd.DataFrame) -> pd.DataFrame:
+    need = ["game_id", "season", "date", "home", "away", "home_pts", "away_pts"]
+    miss = [c for c in need if c not in df.columns]
+    if miss:
+        raise ValueError(f"경기 데이터에 컬럼이 없습니다: {miss}")
+    df = df[need].dropna().copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+    df["home_pts"] = df["home_pts"].astype(int)
+    df["away_pts"] = df["away_pts"].astype(int)
+    df["season"] = df["season"].astype(str)
+    df = df[df["home_pts"] != df["away_pts"]]
+    return df.drop_duplicates("game_id").reset_index(drop=True)
