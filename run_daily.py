@@ -65,6 +65,7 @@ def main():
     # ---------- 입력 ----------
     from pathlib import Path
     games, errors = read_today(Path(args.input), now)
+    warnings = [f"입력 오류 {e}" for e in errors]   # 리포트 맨 위 경고 배너에 표시
     for e in errors:
         print(f"  [입력 오류] {e}")
     print(f"today.txt: {len(games)}경기 읽음")
@@ -82,7 +83,14 @@ def main():
         data[lg] = df
         if df.empty:
             print(f"  {lg} 경기 데이터가 없어 예측을 건너뜁니다.")
+            if any(g.league == lg for g in games):
+                warnings.append(f"{lg} 경기 데이터가 없어 {lg} 경기는 분석하지 못했습니다. "
+                                f"인터넷 연결을 확인하고 다시 실행하세요.")
             continue
+        last = pd.Timestamp(df["date"].max()).date()
+        gap = (now.astimezone(config.LEAGUES[lg]["local_tz"]).date() - last).days
+        if gap > 4 and now.month in (10, 11, 12, 1, 2, 3, 4) and any(g.league == lg for g in games):
+            warnings.append(f"{lg} 데이터가 {gap}일 전 경기({last})까지만 있습니다. 최신 결과가 반영되지 않았을 수 있어요.")
         print(f"  총 {len(df)}경기, 시즌: {', '.join(sorted(df['season'].unique()))}, 마지막 경기일 {df['date'].max()}")
         fb = FeatureBuilder(lg)
         table = fb.build(df)
@@ -90,6 +98,9 @@ def main():
         if "error" in v:
             print(f"  검증 생략: {v['error']}")
         else:
+            if v["accuracy"] < v["home_always_acc"]:
+                warnings.append(f"{lg} 승패 모델이 최근 시즌 검증에서 '홈팀 무조건'보다 못했습니다 "
+                                f"({v['accuracy']:.0%} vs {v['home_always_acc']:.0%}). 승패 확률은 참고만 하세요.")
             print(f"  검증({v['valid_season']} 시즌, 학습 {v['train_games']} / 검증 {v['valid_games']}경기)")
             print(f"    적중률 {v['accuracy']:.3f}  로그손실 {v['log_loss']:.4f}  브라이어 {v['brier']:.4f}")
             print(f"    비교: 홈팀 무조건 {v['home_always_acc']:.3f} / Elo만 {v['elo_only_acc']:.3f}"
@@ -124,6 +135,7 @@ def main():
             home, away = mapper.to_data(g.league, g.home_kr), mapper.to_data(g.league, g.away_kr)
         except ValueError as e:
             print(f"  [팀명 오류] {g.no}번: {e}")
+            warnings.append(f"팀명 오류 {g.no}번: {e}")
             continue
         items.append({"no": g.no, "league": g.league, "start_kst": g.start_kst,
                       "home_kr": g.home_kr, "away_kr": g.away_kr, "home": home, "away": away,
@@ -212,7 +224,7 @@ def main():
     perf = history.report()
     for title, df in perf:
         display.table(df, title)
-    html = report.render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf)
+    html = report.render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings)
     for name in (f"{stamp}.html", "latest.html"):
         (config.OUTPUT_DIR / name).write_text(html, encoding="utf-8")
     lines = headline(top_ev, top_p, now)

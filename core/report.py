@@ -86,6 +86,10 @@ th,td{padding:8px 6px;text-align:right;border-top:1px solid var(--line);white-sp
 th:first-child,td:first-child{text-align:left}
 th{color:var(--sub);font-weight:600;border-top:none}
 .note{font-size:12px;color:var(--sub);margin-top:8px}
+.alerts{margin-top:16px;background:var(--gold-soft);border:1px solid #f1dfb0;color:#7a5410;border-radius:12px;
+padding:12px 14px;font-size:13px}
+.alerts b{display:block;margin-bottom:4px}
+.alerts ul{margin:0;padding-left:18px}
 footer{margin-top:36px;font-size:12px;color:var(--sub);line-height:1.6}
 @media (max-width:640px){
  .legs{grid-template-columns:1fr}.plus{justify-content:center;margin:-4px 0}
@@ -217,7 +221,14 @@ def _models(info):
             f'아직 모델을 믿기 어렵다는 뜻입니다. 오차는 평균적으로 빗나간 점수입니다.</div></div>')
 
 
-def render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf) -> str:
+def _alerts(warnings):
+    if not warnings:
+        return ""
+    items = "".join(f"<li>{escape(w)}</li>" for w in warnings)
+    return f'<div class="alerts"><b>⚠ 확인이 필요해요</b><ul>{items}</ul></div>'
+
+
+def render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings=()) -> str:
     day = f"{now.month}/{now.day}({WEEK[now.weekday()]})"
     perf_html = "".join(f'<h2>{escape(t)}</h2><div class="card">{_table(d)}</div>' for t, d in perf)
     return f"""<!DOCTYPE html>
@@ -227,6 +238,7 @@ def render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf) -> str:
 <body><div class="wrap">
 <header><h1>프로토 농구 분석 리포트</h1>
 <p>{now:%Y-%m-%d} {day[-3:]} {now:%H:%M} KST 기준 · 추천 대상 {w0:%m/%d %H:%M} ~ {w1:%m/%d %H:%M} · {escape(mode)}</p></header>
+{_alerts(warnings)}
 {_hero(top_ev, top_p, day)}
 <h2>추천 조합 TOP 3</h2>
 <div class="grid2">{_combo_list(top_ev, "기대값 순", "ev")}{_combo_list(top_p, "적중확률 순", "p")}</div>
