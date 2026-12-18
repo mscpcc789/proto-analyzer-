@@ -10,12 +10,15 @@ NBA와 KBL 경기 결과로 **승패·핸디캡·언더오버** 확률을 종목
 
 ## 1. 설치 (처음 한 번)
 
-```bash
-python -m venv .venv
-source .venv/bin/activate        # 윈도우: .venv\Scripts\activate
-pip install -r requirements.txt
-```
+1. 파이썬 설치: https://www.python.org/downloads (윈도우는 설치 첫 화면에서 **"Add Python to PATH" 체크**)
+2. 이 폴더에서 **`1_설치.bat` 더블클릭** (맥은 `1_설치.command`)
+3. 끝. 이후 매일은 **`2_실행.bat` 더블클릭** (맥은 `2_실행.command`) → 리포트가 브라우저에 열립니다.
 
+명령어로 하고 싶다면:
+```bash
+pip install -r requirements.txt
+python run_daily.py
+```
 Python 3.10 이상.
 
 ## 2. 매일 사용법
@@ -53,6 +56,8 @@ Python 3.10 이상.
    - `output/YYYY-MM-DD.html` (항상 최신은 `output/latest.html`) — 휴대폰으로 보내서 열어도 됩니다.
    - 맨 위에 오늘의 최고 조합 카드, 그 아래 TOP 3 조합, 경기별 분석(막대그래프), 모델 상태, 누적 성적.
    - 자동으로 열리는 게 싫으면 `python run_daily.py --no-open`. 예약 자동 실행 때는 열지 않고 파일만 만듭니다.
+   - 확인할 게 있으면 리포트 맨 위에 **노란 경고 배너**가 뜹니다: 입력·팀명 오류, 데이터가 며칠째 갱신 안 됨,
+     데이터가 없어 분석 못 한 리그, 모델이 검증에서 "홈팀 무조건"보다 못했을 때.
 
    터미널에도 맨 마지막에 오늘의 추천이 한 줄로 나옵니다.
 
