@@ -56,6 +56,17 @@ Python 3.10 이상.
 
 성적만 따로 보기: `python update_results.py`
 
+## 2-1. 매일 자동 실행 (한 번만 등록)
+
+PC가 켜져 있으면 매일 정해진 시간(기본 오전 10시)에 알아서 실행되고, 결과는 `output/` 폴더에 쌓입니다.
+실행 기록은 `output/run_log.txt` 에 남습니다.
+
+- **윈도우:** `scripts/install_schedule_windows.bat` 을 더블클릭하면 작업 스케줄러에 등록됩니다.
+  시간을 바꾸려면 파일 안의 `/ST 10:00` 을 고치세요. 해제: `schtasks /Delete /TN ProtoAnalyzerDaily /F`
+- **맥/리눅스:** 터미널에서 `bash scripts/install_schedule_mac.sh` 를 실행하면 crontab 에 등록됩니다.
+
+※ 배당(`input/today.txt`)은 아직 직접 넣어야 합니다. 배당 자동 수집은 준비 중입니다.
+
 ## 3. 출력 읽는 법
 
 ### 경기별 분석 (경기마다 `승`/`패` 두 줄)
@@ -145,5 +156,6 @@ data/                 수집 데이터 + team_map.csv
 models/               학습된 모델
 input/today.txt       그날 배당
 output/               결과 CSV, 누적 기록
+scripts/              매일 자동 실행 등록 스크립트 (윈도우/맥)
 tests/                오프라인 테스트 (python tests/test_offline.py)
 ```
