@@ -104,11 +104,18 @@ from sklearn.linear_model import Ridge
 
 from core.features import MARGIN_FEATURES, TOTAL_FEATURES
 
-SCORE_TARGETS = {"margin": MARGIN_FEATURES, "total": TOTAL_FEATURES}
+# 이름: (피처, 학습 목표 컬럼, 기준값 컬럼)
+#   총점은 '리그 평균 총점(2×lg_avg)에서 벗어난 정도'를 학습하고, 예측할 때 기준값을 다시 더한다.
+SCORE_TARGETS = {"margin": (MARGIN_FEATURES, "margin", None),
+                 "total": (TOTAL_FEATURES, "total_dev", "lg_avg")}
+
+
+def _base(df, base_col):
+    return 0.0 if base_col is None else 2 * df[base_col].to_numpy()
 
 
 def _reg():
-    return make_pipeline(StandardScaler(), Ridge(alpha=1.0))
+    return make_pipeline(StandardScaler(), Ridge(alpha=10.0))
 
 
 def validate_scores(table: pd.DataFrame, valid_season: str | None = None) -> dict:
@@ -121,9 +128,9 @@ def validate_scores(table: pd.DataFrame, valid_season: str | None = None) -> dic
     if len(te) < 20 or len(tr) < 50:
         return {}
     out = {}
-    for target, feats in SCORE_TARGETS.items():
-        m = _reg().fit(tr[feats], tr[target])
-        err = te[target].to_numpy() - m.predict(te[feats])
+    for target, (feats, y, base) in SCORE_TARGETS.items():
+        m = _reg().fit(tr[feats], tr[y])
+        err = te[target].to_numpy() - (m.predict(te[feats]) + _base(te, base))
         rmse = float(np.sqrt((err ** 2).mean()))
         out[target] = {"mae": float(np.abs(err).mean()), "rmse": rmse, "bias": float(err.mean()),
                        "within_1sd": float((np.abs(err) <= rmse).mean())}
@@ -134,18 +141,23 @@ def train_scores(table: pd.DataFrame, valid: dict) -> dict:
     """{'margin': (모델, sd), 'total': (모델, sd)}"""
     t = _usable(table)
     out = {}
-    for target, feats in SCORE_TARGETS.items():
-        m = _reg().fit(t[feats], t[target])
+    for target, (feats, y, base) in SCORE_TARGETS.items():
+        m = _reg().fit(t[feats], t[y])
         sd = valid.get(target, {}).get("rmse")
         if not sd:   # 검증 불가 시 학습 오차를 조금 키워서 사용
-            sd = float(np.std(t[target] - m.predict(t[feats]))) * 1.1
+            sd = float(np.std(t[y] - m.predict(t[feats]))) * 1.1
         out[target] = (m, sd)
     return out
 
 
 def predict_score(score_models: dict, feat: dict) -> dict:
     X = pd.DataFrame([feat])
-    return {t: (float(m.predict(X[SCORE_TARGETS[t]])[0]), sd) for t, (m, sd) in score_models.items()}
+    out = {}
+    for t, (m, sd) in score_models.items():
+        feats, _, base = SCORE_TARGETS[t]
+        mu = float(m.predict(X[feats])[0]) + (float(_base(X, base)[0]) if base else 0.0)
+        out[t] = (mu, sd)
+    return out
 
 
 def _cdf(x, mu, sd):

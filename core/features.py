@@ -29,8 +29,10 @@ FEATURES = ["elo_diff", "l10_diff", "home_home_wpct", "away_away_wpct",
             "margin_diff", "home_b2b", "away_b2b", "rest_diff"]
 # 점수차(핸디캡) 회귀: 승패 피처 그대로
 MARGIN_FEATURES = FEATURES
-# 총점(언더오버) 회귀: 양 팀 득점·실점 수준, 리그 평균, 연전/휴식
-TOTAL_FEATURES = ["tot_season", "tot_l10", "lg_avg", "home_b2b", "away_b2b", "rest_sum"]
+# 총점(언더오버) 회귀: '현재 리그 평균 총점'에서 얼마나 벗어날지를 예측한다.
+#   rel_season / rel_l10 = 양 팀 (득점+실점) 합 - 리그 평균의 4배  (시즌 / 최근 10경기)
+# 시즌마다 리그 전체 득점이 크게 바뀌어도(예: KBL 156→168점) 치우치지 않게 하기 위함.
+TOTAL_FEATURES = ["rel_season", "rel_l10", "home_b2b", "away_b2b", "rest_sum"]
 
 
 @dataclass
@@ -68,6 +70,7 @@ class FeatureBuilder:
         self.lg_prior = cfg["avg_team_pts"]
         self.lg_pts = 0.0
         self.lg_n = 0
+        self.lg_k = cfg.get("lg_avg_k", 20.0)  # 시즌 초반 리그 평균을 지난 시즌 값에 붙잡아 둘 정도(팀-경기 수)
 
     # ---- 상태 관리 -------------------------------------------------------
     def _team(self, name: str, season: str) -> TeamState:
@@ -87,7 +90,7 @@ class FeatureBuilder:
             if self.lg_n:
                 self.lg_prior = self.lg_pts / self.lg_n
             self.lg_season, self.lg_pts, self.lg_n = season, 0.0, 0
-        k = 60.0
+        k = self.lg_k
         return (self.lg_pts + self.lg_prior * k) / (self.lg_n + k)
 
     @staticmethod
@@ -117,8 +120,8 @@ class FeatureBuilder:
         a_pf, a_pa = avg(a.pf_sum, a.season_n, 5), avg(a.pa_sum, a.season_n, 5)
         p10 = lambda t, i: avg(sum(x[i] for x in t.last10), len(t.last10), 3)
         return {
-            "tot_season": h_pf + h_pa + a_pf + a_pa,
-            "tot_l10": p10(h, 2) + p10(h, 3) + p10(a, 2) + p10(a, 3),
+            "rel_season": h_pf + h_pa + a_pf + a_pa - 4 * lg,
+            "rel_l10": p10(h, 2) + p10(h, 3) + p10(a, 2) + p10(a, 3) - 4 * lg,
             "lg_avg": lg,
             "rest_sum": h_rest + a_rest,
             "elo_diff": h.elo + self.hfa - a.elo,
@@ -171,7 +174,8 @@ class FeatureBuilder:
             f["min_hist"] = min(self.teams[r.home].total_n, self.teams[r.away].total_n)
             f.update(game_id=r.game_id, season=r.season, date=r.date, home=r.home,
                      away=r.away, home_win=int(r.home_pts > r.away_pts),
-                     margin=r.home_pts - r.away_pts, total=r.home_pts + r.away_pts)
+                     margin=r.home_pts - r.away_pts, total=r.home_pts + r.away_pts,
+                     total_dev=r.home_pts + r.away_pts - 2 * f["lg_avg"])
             rows.append(f)
             self.update(r.home, r.away, d, r.season, r.home_pts, r.away_pts)
         return pd.DataFrame(rows)
