@@ -6,7 +6,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
-from core.analysis import analyze, window
+from core.analysis import analyze, settle_hit, window
+from core.model import p_above, p_below
+from core.proto_input import parse_line
 from core.combos import build_combos
 from core.features import FeatureBuilder
 from core.model import train_full, validate
@@ -43,10 +45,10 @@ def test_team_map():
         pass
 
 
-def _item(no, lg, t, h, a, p):
+def _item(no, lg, t, h, a, p, market="승패", line=None):
     return {"no": no, "league": lg, "start_kst": datetime.fromisoformat(t).replace(tzinfo=config.KST),
-            "home_kr": h, "away_kr": a, "home": h, "away": a, "odds_home": 1.9, "odds_away": 1.9,
-            "p_home": p, "note": ""}
+            "home_kr": h, "away_kr": a, "home": h, "away": a, "market": market, "line": line,
+            "odds1": 1.9, "odds2": 1.9, "p1": p, "p2": 1 - p, "mu": 0.0, "note": ""}
 
 
 def test_combos_rules():
@@ -66,6 +68,33 @@ def test_combos_rules():
     r = combos.iloc[0]
     assert abs(r["합산배당"] - r["배당1"] * r["배당2"]) < 1e-9
     assert abs(r["조합EV"] - (r["적중확률"] * r["합산배당"] - 1)) < 1e-9
+
+
+def test_same_game_other_market_not_combined():
+    items = [_item("1", "NBA", "2026-12-19 09:00", "A", "B", 0.6),
+             _item("2", "NBA", "2026-12-19 09:00", "A", "B", 0.7, "언오바", 220.5),
+             _item("3", "KBL", "2026-12-19 14:00", "X", "Y", 0.5, "핸디", -3.5)]
+    combos, mode = build_combos(analyze(items, NOW))
+    assert len(combos) == 8                     # NBA 선택 4개 × KBL 선택 2개, 같은 경기끼리는 없음
+    assert all(("|A|B|" in a) != ("|A|B|" in b) for a, b in zip(combos["key1"], combos["key2"]))
+
+
+def test_input_markets():
+    g = parse_line("1,NBA,2026-12-19 09:00,보스턴,뉴욕,언오바,221.5,O1.90,U1.80".split(","), NOW)
+    assert (g.market, g.line, g.odds1, g.odds2) == ("언오바", 221.5, 1.80, 1.90)   # odds1 = 언더
+    g = parse_line("2,KBL,12-19 14:00,서울SK,창원LG,핸디,-3.5,1.85,1.85".split(","), NOW)
+    assert (g.market, g.line) == ("핸디", -3.5)
+    g = parse_line("3,KBL,12-19 14:00,서울SK,창원LG,1.6,2.1".split(","), NOW)
+    assert g.market == "승패"
+
+
+def test_settle_and_probs():
+    assert settle_hit("핸디", "핸디승", -4.5, 110, 105) == 1     # 110-4.5 > 105
+    assert settle_hit("핸디", "핸디패", -4.5, 110, 107) == 1
+    assert settle_hit("언오바", "오버", 220.5, 110, 111) == 1
+    assert settle_hit("언오바", "언더", 220, 110, 110) == 0      # 같은 값 = 미적중 처리
+    assert abs(p_above(220, 15, 220.5) + p_below(220, 15, 220.5) - 1) < 1e-9
+    assert p_above(220, 15, 220) + p_below(220, 15, 220) < 1    # 정수 기준점: 같은 값 확률 제외
 
 
 def test_model_pipeline():

@@ -2,8 +2,8 @@
 
 1) 데이터 갱신 (NBA: nba_api, KBL: 온라인 수집 → 실패 시 data/kbl/games.csv)
 2) 리그별 피처 생성 → 로지스틱 회귀 검증(마지막 시즌) → 전체 재학습
-3) input/today.txt 읽기 → 경기별 확률·엣지·EV
-4) 지금~내일 23:59(KST) 경기로 2폴더 조합 추천 (EV 상위 3 / 확률 상위 3)
+3) input/today.txt 읽기 (승패·핸디·언오바) → 선택지별 확률·엣지·EV
+4) 지금~내일 23:59(KST) 경기의 모든 선택지로 2폴더 조합 추천 (EV 상위 3 / 확률 상위 3)
 5) output/날짜.csv, output/날짜_조합.csv 저장 + history.csv 누적 + 지난 예측 자동 채점
 """
 import argparse
@@ -70,11 +70,11 @@ def main():
 
     mapper = TeamMapper()
     pend = history._read(config.HISTORY_FILE, history.H_COLS)
-    pending_leagues = set(pend.loc[pend["home_win"].isna(), "league"].dropna())
+    pending_leagues = set(pend.loc[pend["home_pts"].isna(), "league"].dropna())
     leagues = sorted({g.league for g in games} | pending_leagues)
 
     # ---------- 데이터 + 모델 ----------
-    data, builders, models = {}, {}, {}
+    data, builders, models, score_models = {}, {}, {}, {}
     for lg in leagues:
         print(f"\n[{lg}] 데이터 준비")
         df = COLLECTORS[lg].load_games(update=not args.no_fetch)
@@ -94,10 +94,19 @@ def main():
             print(f"    비교: 홈팀 무조건 {v['home_always_acc']:.3f} / Elo만 {v['elo_only_acc']:.3f}"
                   f" (로그손실 {v['elo_only_log_loss']:.4f})")
             display.table(v["calibration"], f"{lg} 보정(calibration): 예측 구간별 실제 홈승률")
+        sv = model.validate_scores(table)
+        if sv:
+            mg, tt = sv["margin"], sv["total"]
+            print(f"  점수 모델 검증: 점수차 평균오차 {mg['mae']:.1f}점(표준편차 {mg['rmse']:.1f}), "
+                  f"총점 평균오차 {tt['mae']:.1f}점(표준편차 {tt['rmse']:.1f})")
+            print(f"    ±1 표준편차 안에 든 비율: 점수차 {mg['within_1sd']:.0%}, 총점 {tt['within_1sd']:.0%}"
+                  f" (정규분포 가정이 맞으면 약 68%)")
         m, n = model.train_full(table)
-        model.save(lg, m, {k: val for k, val in v.items()} | {"trained_games": n})
-        display.table(model.coefficients(m), f"{lg} 모델 계수 (전체 {n}경기로 재학습)")
-        builders[lg], models[lg] = fb, m
+        model.save(lg, m, {k: val for k, val in v.items()} | {"trained_games": n, "scores": sv})
+        sm = model.train_scores(table, sv)
+        model.save_scores(lg, sm)
+        display.table(model.coefficients(m), f"{lg} 승패 모델 계수 (전체 {n}경기로 재학습)")
+        builders[lg], models[lg], score_models[lg] = fb, m, sm
 
     # ---------- 지난 예측 채점 ----------
     n_set = history.settle(data, now)
@@ -116,13 +125,14 @@ def main():
             continue
         items.append({"no": g.no, "league": g.league, "start_kst": g.start_kst,
                       "home_kr": g.home_kr, "away_kr": g.away_kr, "home": home, "away": away,
-                      "odds_home": g.odds_home, "odds_away": g.odds_away,
-                      "note": g.time_note, "p_home": None})
+                      "market": g.market, "line": g.line, "odds1": g.odds1, "odds2": g.odds2,
+                      "note": g.time_note, "p1": None, "p2": None, "mu": None})
     for it in items:
         fill_time(it, schedules[it["league"]], now)
         if it["start_kst"] is None:
             it["note"] = (it["note"] + " 시작시간을 입력하세요(조합 제외)").strip()
     items.sort(key=lambda x: (x["start_kst"] or now, x["no"]))
+    feats = {}   # 같은 경기의 승패/핸디/언오바는 같은 피처를 쓴다
     for it in items:
         lg = it["league"]
         if lg not in models:
@@ -130,12 +140,27 @@ def main():
             continue
         fb = builders[lg]
         d = (it["start_kst"] or now).astimezone(config.LEAGUES[lg]["local_tz"]).date()
-        f = fb.features_for(it["home"], it["away"], d, season_of(lg, d))
-        it["p_home"] = float(model.predict(models[lg], [f])[0])
-        for t in (it["home"], it["away"]):   # 같은 팀이 이틀 연속 나오면 다음 경기를 연전으로 인식
-            st = fb.teams[t]
-            if st.last_date is None or d > st.last_date:
-                st.last_date = d
+        fk = (lg, it["home"], it["away"], d)
+        if fk not in feats:
+            feats[fk] = fb.features_for(it["home"], it["away"], d, season_of(lg, d))
+            for t in (it["home"], it["away"]):   # 같은 팀이 이틀 연속 나오면 다음 경기를 연전으로 인식
+                st = fb.teams[t]
+                if st.last_date is None or d > st.last_date:
+                    st.last_date = d
+        f = feats[fk]
+        if it["market"] == "승패":
+            ph = float(model.predict(models[lg], [f])[0])
+            it.update(p1=ph, p2=1 - ph, mu=ph)
+        else:
+            pred = model.predict_score(score_models[lg], f)
+            if it["market"] == "핸디":     # 핸디승: 점수차 + 핸디 > 0
+                mu, sd = pred["margin"]
+                it.update(mu=mu, p1=model.p_above(mu, sd, -it["line"]),
+                          p2=model.p_below(mu, sd, -it["line"]))
+            else:                           # 언더: 총점 < 기준점
+                mu, sd = pred["total"]
+                it.update(mu=mu, p1=model.p_below(mu, sd, it["line"]),
+                          p2=model.p_above(mu, sd, it["line"]))
 
     sel = analyze(items, now)
     stamp = now.strftime("%Y-%m-%d")
@@ -143,7 +168,7 @@ def main():
     if sel.empty:
         print("\n분석할 경기가 없습니다. input/today.txt 를 확인하세요.")
         return 1
-    sel.drop(columns=["game_key", "home", "away", "start_kst"]).to_csv(
+    sel.drop(columns=["game_key", "sel_id", "home", "away", "start_kst"]).to_csv(
         config.OUTPUT_DIR / f"{stamp}.csv", index=False, encoding="utf-8-sig")
 
     show = sel.copy()
@@ -152,9 +177,9 @@ def main():
     for c in ("엣지", "EV"):
         show[c] = show[c].map(display.fmt_signed_pct)
     show["경기"] = show["홈"] + " vs " + show["원정"]
-    display.table(show[["번호", "리그", "시작(KST)", "경기", "선택", "선택팀", "내확률", "배당",
-                        "배당확률", "엣지", "EV", "가치경기", "상태", "비고"]],
-                  "경기별 분석 (선택: 승=홈팀 승, 패=홈팀 패/원정 승)")
+    display.table(show[["번호", "리그", "시작(KST)", "경기", "종류", "선택", "선택내용", "예상",
+                        "내확률", "배당", "배당확률", "엣지", "EV", "가치경기", "상태", "비고"]],
+                  "선택지별 분석 (승패: 승=홈승/패=원정승, 핸디: 홈팀 기준, 언오바: 총점)")
 
     # ---------- 2폴더 조합 ----------
     combos, mode = build_combos(sel)

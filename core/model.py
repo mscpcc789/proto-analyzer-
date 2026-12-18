@@ -91,3 +91,78 @@ def coefficients(model) -> pd.DataFrame:
 
 def predict(model, feats: list[dict]) -> np.ndarray:
     return model.predict_proba(pd.DataFrame(feats)[FEATURES])[:, 1]
+
+
+# ---------------------------------------------------------------------------
+# 점수 모델: 점수차(핸디캡용)와 총점(언더오버용)을 선형 회귀로 예측하고,
+# 실제 값이 '예측값 ± 표준편차(sd)'의 정규분포를 따른다고 보고 확률을 계산한다.
+# sd 는 검증 시즌의 실제 오차(RMSE)를 쓴다 → 확률이 과신하지 않도록.
+# ---------------------------------------------------------------------------
+from math import erf, sqrt
+
+from sklearn.linear_model import Ridge
+
+from core.features import MARGIN_FEATURES, TOTAL_FEATURES
+
+SCORE_TARGETS = {"margin": MARGIN_FEATURES, "total": TOTAL_FEATURES}
+
+
+def _reg():
+    return make_pipeline(StandardScaler(), Ridge(alpha=1.0))
+
+
+def validate_scores(table: pd.DataFrame, valid_season: str | None = None) -> dict:
+    t = _usable(table)
+    seasons = sorted(t["season"].unique())
+    if len(seasons) < 2:
+        return {}
+    vs = valid_season or seasons[-1]
+    tr, te = t[t["season"] < vs], t[t["season"] == vs]
+    if len(te) < 20 or len(tr) < 50:
+        return {}
+    out = {}
+    for target, feats in SCORE_TARGETS.items():
+        m = _reg().fit(tr[feats], tr[target])
+        err = te[target].to_numpy() - m.predict(te[feats])
+        rmse = float(np.sqrt((err ** 2).mean()))
+        out[target] = {"mae": float(np.abs(err).mean()), "rmse": rmse, "bias": float(err.mean()),
+                       "within_1sd": float((np.abs(err) <= rmse).mean())}
+    return out
+
+
+def train_scores(table: pd.DataFrame, valid: dict) -> dict:
+    """{'margin': (모델, sd), 'total': (모델, sd)}"""
+    t = _usable(table)
+    out = {}
+    for target, feats in SCORE_TARGETS.items():
+        m = _reg().fit(t[feats], t[target])
+        sd = valid.get(target, {}).get("rmse")
+        if not sd:   # 검증 불가 시 학습 오차를 조금 키워서 사용
+            sd = float(np.std(t[target] - m.predict(t[feats]))) * 1.1
+        out[target] = (m, sd)
+    return out
+
+
+def predict_score(score_models: dict, feat: dict) -> dict:
+    X = pd.DataFrame([feat])
+    return {t: (float(m.predict(X[SCORE_TARGETS[t]])[0]), sd) for t, (m, sd) in score_models.items()}
+
+
+def _cdf(x, mu, sd):
+    return 0.5 * (1 + erf((x - mu) / (sd * sqrt(2))))
+
+
+def p_above(mu, sd, t):
+    """P(실제 점수 > t). 점수는 정수이므로 연속성 보정.
+    t가 정수(예: 기준점 220)면 같은 값은 적중 아님(보수적으로 '미적중' 처리)."""
+    cut = t + 0.5 if float(t).is_integer() else t
+    return 1 - _cdf(cut, mu, sd)
+
+
+def p_below(mu, sd, t):
+    cut = t - 0.5 if float(t).is_integer() else t
+    return _cdf(cut, mu, sd)
+
+
+def save_scores(league: str, score_models: dict):
+    joblib.dump(score_models, config.MODEL_DIR / f"{league.lower()}_scores.joblib")

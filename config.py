@@ -24,6 +24,7 @@ LEAGUES = {
         "elo_k": 20.0,
         "elo_home_adv": 70.0,    # 홈 어드밴티지(Elo 점수)
         "elo_season_carry": 0.75,  # 새 시즌에 이전 Elo를 얼마나 유지할지(나머지는 평균으로 회귀)
+        "avg_team_pts": 114.0,   # 첫 시즌 시작 시 리그 평균 팀 득점 초기값
     },
     "KBL": {
         "local_tz": KST,
@@ -31,6 +32,7 @@ LEAGUES = {
         "elo_k": 24.0,
         "elo_home_adv": 50.0,
         "elo_season_carry": 0.70,
+        "avg_team_pts": 80.0,
     },
 }
 

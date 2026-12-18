@@ -27,6 +27,10 @@ import config
 
 FEATURES = ["elo_diff", "l10_diff", "home_home_wpct", "away_away_wpct",
             "margin_diff", "home_b2b", "away_b2b", "rest_diff"]
+# 점수차(핸디캡) 회귀: 승패 피처 그대로
+MARGIN_FEATURES = FEATURES
+# 총점(언더오버) 회귀: 양 팀 득점·실점 수준, 리그 평균, 연전/휴식
+TOTAL_FEATURES = ["tot_season", "tot_l10", "lg_avg", "home_b2b", "away_b2b", "rest_sum"]
 
 
 @dataclass
@@ -39,6 +43,8 @@ class TeamState:
     away_w: int = 0
     away_n: int = 0
     margin_sum: float = 0.0
+    pf_sum: float = 0.0       # 이번 시즌 득점 합
+    pa_sum: float = 0.0       # 이번 시즌 실점 합
     season_n: int = 0
     total_n: int = 0
     last_date: date | None = None
@@ -57,6 +63,11 @@ class FeatureBuilder:
         self.hfa = cfg["elo_home_adv"]
         self.carry = cfg["elo_season_carry"]
         self.teams: dict[str, TeamState] = {}
+        # 리그 평균 팀 득점 (시즌별, 시즌 초반엔 지난 시즌 값 쪽으로 당김)
+        self.lg_season = ""
+        self.lg_prior = cfg["avg_team_pts"]
+        self.lg_pts = 0.0
+        self.lg_n = 0
 
     # ---- 상태 관리 -------------------------------------------------------
     def _team(self, name: str, season: str) -> TeamState:
@@ -67,8 +78,17 @@ class FeatureBuilder:
             t.season = season
             t.home_w = t.home_n = t.away_w = t.away_n = 0
             t.margin_sum = 0.0
+            t.pf_sum = t.pa_sum = 0.0
             t.season_n = 0
         return t
+
+    def _league(self, season: str) -> float:
+        if season != self.lg_season:
+            if self.lg_n:
+                self.lg_prior = self.lg_pts / self.lg_n
+            self.lg_season, self.lg_pts, self.lg_n = season, 0.0, 0
+        k = 60.0
+        return (self.lg_pts + self.lg_prior * k) / (self.lg_n + k)
 
     @staticmethod
     def _rest(t: TeamState, d: date):
@@ -89,9 +109,18 @@ class FeatureBuilder:
         a = self._team(away, season)
         h_rest, h_b2b = self._rest(h, d)
         a_rest, a_b2b = self._rest(a, d)
-        l10 = lambda t: _shrunk_pct(sum(w for w, _ in t.last10), len(t.last10))
+        l10 = lambda t: _shrunk_pct(sum(x[0] for x in t.last10), len(t.last10))
         mg = lambda t: t.margin_sum / (t.season_n + 3.0)   # 시즌 초반 0 쪽으로 축소
+        lg = self._league(season)
+        avg = lambda total, n, k: (total + lg * k) / (n + k)  # 리그 평균 쪽으로 축소한 평균
+        h_pf, h_pa = avg(h.pf_sum, h.season_n, 5), avg(h.pa_sum, h.season_n, 5)
+        a_pf, a_pa = avg(a.pf_sum, a.season_n, 5), avg(a.pa_sum, a.season_n, 5)
+        p10 = lambda t, i: avg(sum(x[i] for x in t.last10), len(t.last10), 3)
         return {
+            "tot_season": h_pf + h_pa + a_pf + a_pa,
+            "tot_l10": p10(h, 2) + p10(h, 3) + p10(a, 2) + p10(a, 3),
+            "lg_avg": lg,
+            "rest_sum": h_rest + a_rest,
             "elo_diff": h.elo + self.hfa - a.elo,
             "l10_diff": l10(h) - l10(a),
             "home_home_wpct": _shrunk_pct(h.home_w, h.home_n),
@@ -116,8 +145,13 @@ class FeatureBuilder:
         h.elo += delta
         a.elo -= delta
         # 기록
-        h.last10.append((hw, margin))
-        a.last10.append((1 - hw, -margin))
+        h.last10.append((hw, margin, home_pts, away_pts))
+        a.last10.append((1 - hw, -margin, away_pts, home_pts))
+        h.pf_sum += home_pts; h.pa_sum += away_pts
+        a.pf_sum += away_pts; a.pa_sum += home_pts
+        self._league(season)
+        self.lg_pts += home_pts + away_pts
+        self.lg_n += 2
         h.home_n += 1; h.home_w += hw
         a.away_n += 1; a.away_w += 1 - hw
         h.margin_sum += margin; a.margin_sum -= margin
@@ -136,7 +170,8 @@ class FeatureBuilder:
             f["elo_prob"] = self.elo_prob(r.home, r.away)
             f["min_hist"] = min(self.teams[r.home].total_n, self.teams[r.away].total_n)
             f.update(game_id=r.game_id, season=r.season, date=r.date, home=r.home,
-                     away=r.away, home_win=int(r.home_pts > r.away_pts))
+                     away=r.away, home_win=int(r.home_pts > r.away_pts),
+                     margin=r.home_pts - r.away_pts, total=r.home_pts + r.away_pts)
             rows.append(f)
             self.update(r.home, r.away, d, r.season, r.home_pts, r.away_pts)
         return pd.DataFrame(rows)
