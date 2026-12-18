@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 import config
-from core import display, history, model
+from core import display, history, model, report
 from core.analysis import analyze, window
 from core.combos import build_combos, headline, top_combos
 from core.features import FeatureBuilder, season_of
@@ -30,6 +30,7 @@ def parse_args():
     ap.add_argument("--no-fetch", action="store_true", help="인터넷 수집 없이 저장된 데이터만 사용")
     ap.add_argument("--now", help="기준 시각(KST) 강제 지정, 예: '2026-12-18 15:00' (테스트용)")
     ap.add_argument("--input", default=str(config.TODAY_FILE), help="배당 입력 파일 경로")
+    ap.add_argument("--no-open", action="store_true", help="실행 후 리포트를 브라우저로 열지 않음")
     return ap.parse_args()
 
 
@@ -74,7 +75,7 @@ def main():
     leagues = sorted({g.league for g in games} | pending_leagues)
 
     # ---------- 데이터 + 모델 ----------
-    data, builders, models, score_models = {}, {}, {}, {}
+    data, builders, models, score_models, model_info = {}, {}, {}, {}, {}
     for lg in leagues:
         print(f"\n[{lg}] 데이터 준비")
         df = COLLECTORS[lg].load_games(update=not args.no_fetch)
@@ -107,6 +108,7 @@ def main():
         model.save_scores(lg, sm)
         display.table(model.coefficients(m), f"{lg} 승패 모델 계수 (전체 {n}경기로 재학습)")
         builders[lg], models[lg], score_models[lg] = fb, m, sm
+        model_info[lg] = {"valid": v, "scores": sv, "games": n}
 
     # ---------- 지난 예측 채점 ----------
     n_set = history.settle(data, now)
@@ -202,19 +204,28 @@ def main():
         if (df["조합EV"] <= 0).all():
             print("  ※ 이 목록의 조합 기대값이 모두 0 이하입니다 (장기적으로 손해 예상).")
     if out_rows:
-        pd.concat(out_rows).drop(columns=["key1", "key2", "pick1", "pick2", "요약"]).to_csv(
+        pd.concat(out_rows).drop(columns=["key1", "key2", "pick1", "pick2", "요약", "리그1", "시간1",
+                                    "매치1", "픽1", "리그2", "시간2", "매치2", "픽2"]).to_csv(
             config.OUTPUT_DIR / f"{stamp}_조합.csv", index=False, encoding="utf-8-sig")
 
     history.record(sel, top_ev, top_p, now)
-    for title, df in history.report():
+    perf = history.report()
+    for title, df in perf:
         display.table(df, title)
+    html = report.render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf)
+    for name in (f"{stamp}.html", "latest.html"):
+        (config.OUTPUT_DIR / name).write_text(html, encoding="utf-8")
     lines = headline(top_ev, top_p, now)
     (config.OUTPUT_DIR / f"{stamp}_추천.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"\n저장: output/{stamp}.csv, output/{stamp}_조합.csv, output/{stamp}_추천.txt, output/history.csv")
+    print(f"\n저장: output/{stamp}.html (보기 좋은 리포트), output/{stamp}.csv, output/{stamp}_조합.csv, "
+          f"output/{stamp}_추천.txt, output/history.csv")
     print("\n" + "=" * 70)
     for ln in lines:
         print(ln)
     print("=" * 70)
+    if not args.no_open and sys.stdout.isatty():   # 직접 실행했을 때만 브라우저로 열기 (자동 실행 땐 안 염)
+        import webbrowser
+        webbrowser.open((config.OUTPUT_DIR / f"{stamp}.html").resolve().as_uri())
     return 0
 
 

@@ -40,6 +40,9 @@ def build_combos(sel: pd.DataFrame) -> tuple[pd.DataFrame, str]:
             "선택2": f"[{b['종류']}] {b['선택']}({b['선택내용']})", "배당2": b["배당"], "확률2": b["내확률"],
             "합산배당": odds, "적중확률": prob, "조합EV": prob * odds - 1,
             "요약": f"{a['리그']} {a['요약']} + {b['리그']} {b['요약']}",
+            # 리포트(HTML) 카드용
+            "리그1": a["리그"], "시간1": a["시작(KST)"], "매치1": f"{a['홈']} vs {a['원정']}", "픽1": a["요약"],
+            "리그2": b["리그"], "시간2": b["시작(KST)"], "매치2": f"{b['홈']} vs {b['원정']}", "픽2": b["요약"],
             "key1": a["sel_id"], "pick1": a["선택"], "key2": b["sel_id"], "pick2": b["선택"],
         })
     return pd.DataFrame(rows), mode

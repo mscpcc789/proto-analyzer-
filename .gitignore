@@ -10,4 +10,5 @@ models/*.joblib
 models/*.json
 output/*.csv
 output/*.txt
+output/*.html
 !data/kbl/games.csv
