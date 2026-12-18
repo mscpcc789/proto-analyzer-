@@ -16,6 +16,7 @@ import config
 from core.features import season_of, validate_games
 
 DIR = config.DATA_DIR / "nba"
+TIMEOUT = 30
 
 
 def recent_seasons(n: int, today: date | None = None) -> list[str]:
@@ -24,7 +25,7 @@ def recent_seasons(n: int, today: date | None = None) -> list[str]:
     return [f"{y}-{str(y + 1)[-2:]}" for y in range(cur - n + 1, cur + 1)]
 
 
-def _retry(fn, tries=3, wait=3):
+def _retry(fn, tries=2, wait=3):
     last = None
     for i in range(tries):
         try:
@@ -40,7 +41,7 @@ def fetch_season_games(season: str) -> pd.DataFrame:
     raw = _retry(lambda: leaguegamefinder.LeagueGameFinder(
         player_or_team_abbreviation="T", season_nullable=season,
         league_id_nullable="00", season_type_nullable="Regular Season",
-        timeout=60).get_data_frames()[0])
+        timeout=TIMEOUT).get_data_frames()[0])
     return team_rows_to_games(raw, season)
 
 
@@ -63,13 +64,13 @@ def fetch_team_stats(season: str) -> pd.DataFrame:
     from nba_api.stats.endpoints import leaguedashteamstats
     return _retry(lambda: leaguedashteamstats.LeagueDashTeamStats(
         season=season, measure_type_detailed_defense="Advanced",
-        per_mode_detailed="PerGame", timeout=60).get_data_frames()[0])
+        per_mode_detailed="PerGame", timeout=TIMEOUT).get_data_frames()[0])
 
 
 def fetch_schedule(season: str) -> pd.DataFrame:
     from nba_api.stats.endpoints import scheduleleaguev2
     df = _retry(lambda: scheduleleaguev2.ScheduleLeagueV2(
-        season=season, timeout=60).get_data_frames()[0])
+        season=season, timeout=TIMEOUT).get_data_frames()[0])
     df = df[["gameId", "gameDateTimeUTC", "homeTeam_teamTricode", "awayTeam_teamTricode"]].copy()
     df.columns = ["game_id", "utc", "home", "away"]
     df["start_kst"] = pd.to_datetime(df["utc"], utc=True).dt.tz_convert(config.KST)
@@ -81,9 +82,10 @@ def load_games(update: bool = True, log=print) -> pd.DataFrame:
     seasons = recent_seasons(config.LEAGUES["NBA"]["n_seasons"])
     current = seasons[-1]
     frames = []
+    online = update          # 한 번 실패하면 이번 실행에서는 더 기다리지 않고 캐시 사용
     for s in seasons:
         path = DIR / f"games_{s}.csv"
-        need = update and (s == current or not path.exists())
+        need = online and (s == current or not path.exists())
         if need:
             try:
                 df = fetch_season_games(s)
@@ -94,12 +96,13 @@ def load_games(update: bool = True, log=print) -> pd.DataFrame:
                 except Exception as e:
                     log(f"  NBA {s} 팀 스탯 수집 실패(무시): {type(e).__name__}")
             except Exception as e:
-                log(f"  NBA {s} 수집 실패 → 캐시 사용: {type(e).__name__}: {str(e)[:80]}")
+                online = False
+                log(f"  NBA {s} 수집 실패 → 이번 실행은 저장된 데이터 사용: {type(e).__name__}: {str(e)[:80]}")
         if path.exists():
             frames.append(pd.read_csv(path, dtype={"game_id": str}))
         else:
             log(f"  NBA {s}: 데이터 없음")
-    if update:
+    if online:
         try:
             fetch_schedule(current).to_csv(DIR / f"schedule_{current}.csv", index=False)
         except Exception as e:

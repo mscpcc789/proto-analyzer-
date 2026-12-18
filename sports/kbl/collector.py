@@ -1,6 +1,7 @@
 """KBL 데이터 수집.
 
-1순위: 온라인 수집 (fetch_online) → data/kbl/games_scraped.csv
+1순위: 온라인 수집 (fetch_online, KBL 공식 사이트 API) → data/kbl/games_scraped.csv
+       (예정 경기는 data/kbl/schedule.csv — today.txt 시간 보정용)
 2순위: 직접 입력 CSV            → data/kbl/games.csv  (항상 함께 읽어서 합침)
 
 온라인 수집이 막히거나 사이트 구조가 바뀌어 실패하면 CSV만으로 진행한다.
@@ -9,6 +10,8 @@ CSV 형식 (헤더 필수, 팀명은 한글/별칭 아무거나 — team_map.csv
     2025-10-03,서울SK,창원LG,78,72
 season, game_id 컬럼은 없으면 자동으로 채운다.
 """
+from datetime import date, datetime, timedelta
+
 import pandas as pd
 import requests
 
@@ -21,11 +24,18 @@ MANUAL = DIR / "games.csv"
 SCRAPED = DIR / "games_scraped.csv"
 
 
-def fetch_online(log=print) -> pd.DataFrame | None:
-    """KBL 공개 경기 결과 수집. 실패하면 None.
+API = "https://api.kbl.or.kr/match/list"
+HEADERS = {  # KBL 웹사이트가 API를 부를 때 보내는 헤더 (없으면 '필수 헤더 누락' 오류)
+    "Channel": "WEB", "TeamCode": "XX", "lang": "ko", "X-Requested-With": "XMLHttpRequest",
+    "Origin": "https://www.kbl.or.kr", "Referer": "https://www.kbl.or.kr/",
+    "User-Agent": "Mozilla/5.0",
+}
 
-    kbl.or.kr 일정/결과 페이지에서 경기 결과를 읽는다. 사이트는 예고 없이 구조가
-    바뀔 수 있으므로 실패해도 전체 실행은 계속되고 CSV로 대체된다.
+
+def fetch_online(log=print) -> pd.DataFrame | None:
+    """KBL 공식 사이트(api.kbl.or.kr)에서 정규시즌 경기 결과를 수집. 실패하면 None.
+
+    사이트 구조가 바뀌거나 막히면 None을 돌려주고 CSV로 대체된다.
     """
     if not config.KBL_SCRAPE_ENABLED:
         return None
@@ -36,12 +46,75 @@ def fetch_online(log=print) -> pd.DataFrame | None:
         return None
 
 
+def _month_list(season_start_year: int, until: date):
+    """시즌의 월 목록 (9월 ~ 다음 해 5월, until 이후는 제외)."""
+    y, m = season_start_year, 9
+    while (y, m) <= (season_start_year + 1, 5):
+        first = date(y, m, 1)
+        if first > until:
+            break
+        last = (date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1))
+        yield first, min(last, until)
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+
+def _fetch_range(d0: date, d1: date) -> list[dict]:
+    r = requests.get(API, params={"fromDate": d0.strftime("%Y%m%d"), "toDate": d1.strftime("%Y%m%d"),
+                                  "tcodeList": "all"}, headers=HEADERS, timeout=config.KBL_TIMEOUT)
+    r.raise_for_status()
+    data = r.json()
+    if isinstance(data, dict):   # {"resultCode": "Fail", ...}
+        raise RuntimeError(data.get("message", str(data)[:100]))
+    return data
+
+
 def _scrape_kbl(log) -> pd.DataFrame | None:
-    # 실제 엔드포인트는 접근 확인 후 이 함수에 구현한다 (README 'KBL 데이터' 참고).
-    url = "https://www.kbl.or.kr/"
-    requests.get(url, timeout=config.KBL_TIMEOUT).raise_for_status()
-    log("  KBL 온라인 수집: 결과 파서가 아직 연결되지 않아 CSV를 사용합니다.")
-    return None
+    today = datetime.now(config.KST).date()
+    cur = int(season_of("KBL", today)[:4])
+    n = config.LEAGUES["KBL"]["n_seasons"]
+    old = pd.read_csv(SCRAPED, dtype=str) if SCRAPED.exists() else pd.DataFrame()
+    have = set(old["season"]) if len(old) else set()
+    rows, sched, fetched = [], [], []
+    for y in range(cur - n + 1, cur + 1):
+        season = f"{y}-{str(y + 1)[-2:]}"
+        if season in have and y != cur:      # 지난 시즌은 캐시 사용
+            continue
+        fetched.append(season)
+        until = today + timedelta(days=7) if y == cur else date(y + 1, 5, 31)
+        for d0, d1 in _month_list(y, until):
+            for g in _fetch_range(d0, d1):
+                if g.get("seasonCategory") != "R":        # 정규시즌만 (D리그·컵대회·PO 제외)
+                    continue
+                gd = g["gameDate"]
+                rec = {"game_id": g.get("gmkey") or f"KBL-{gd}-{g['tnameH']}",
+                       "season": season, "date": f"{gd[:4]}-{gd[4:6]}-{gd[6:]}",
+                       "home": g["tnameH"], "away": g["tnameA"]}
+                st = str(g.get("gameStart") or "").zfill(4)
+                if str(g.get("isEnded")) == "1" and g.get("scoreH") is not None:
+                    rows.append(rec | {"home_pts": g["scoreH"], "away_pts": g["scoreA"]})
+                elif st.isdigit():
+                    sched.append(rec | {"start_kst": f"{rec['date']} {st[:2]}:{st[2:]}"})
+    if sched:
+        pd.DataFrame(sched).to_csv(DIR / "schedule.csv", index=False)
+    new = pd.DataFrame(rows)
+    if len(old):
+        old = old[~old["season"].isin(fetched)]
+        new = pd.concat([old, new], ignore_index=True)
+    log(f"  KBL 온라인 수집: 시즌 {', '.join(fetched) or '(캐시)'} 갱신")
+    return new
+
+
+def load_schedule(mapper: TeamMapper | None = None) -> pd.DataFrame | None:
+    """KBL 예정 경기 (시작시각 KST). today.txt 의 KBL 시간 보정/검증용."""
+    path = DIR / "schedule.csv"
+    if not path.exists():
+        return None
+    mapper = mapper or TeamMapper()
+    df = pd.read_csv(path, dtype=str)
+    df["home"] = [mapper.to_data("KBL", x) for x in df["home"]]
+    df["away"] = [mapper.to_data("KBL", x) for x in df["away"]]
+    df["start_kst"] = pd.to_datetime(df["start_kst"]).dt.tz_localize(config.KST)
+    return df
 
 
 def _normalize(df: pd.DataFrame, mapper: TeamMapper) -> pd.DataFrame:

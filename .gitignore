@@ -5,6 +5,7 @@ venv/
 # 수집 데이터·모델·결과물은 매일 바뀌므로 저장소에 올리지 않음
 data/nba/*.csv
 data/kbl/games_scraped.csv
+data/kbl/schedule.csv
 models/*.joblib
 models/*.json
 output/*.csv

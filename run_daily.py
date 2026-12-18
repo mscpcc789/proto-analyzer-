@@ -33,8 +33,8 @@ def parse_args():
     return ap.parse_args()
 
 
-def fill_nba_time(item, schedule, now):
-    """NBA 시간이 비어 있으면 공식 일정(UTC→KST)으로 채우고, 입력값과 다르면 경고."""
+def fill_time(item, schedule, now):
+    """시간이 비어 있으면 공식 일정(NBA: UTC→KST, KBL: KST)으로 채우고, 입력값과 다르면 경고."""
     if schedule is None:
         return
     s = schedule[(schedule["home"] == item["home"]) & (schedule["away"] == item["away"])]
@@ -48,7 +48,8 @@ def fill_nba_time(item, schedule, now):
     official = best["start_kst"].to_pydatetime()
     if item["start_kst"] is None:
         item["start_kst"] = official
-        item["note"] = (item["note"] + " 공식일정 시간 사용(ET→KST)").strip()
+        src = "UTC→KST" if item["league"] == "NBA" else "KBL"
+        item["note"] = (item["note"] + f" 공식일정 시간 사용({src})").strip()
     elif abs(official - item["start_kst"]) > timedelta(minutes=20):
         item["note"] = (item["note"] + f" ⚠공식일정 {official:%m-%d %H:%M} KST").strip()
 
@@ -104,7 +105,8 @@ def main():
         print(f"\n지난 예측 {n_set}경기 결과 채점 완료")
 
     # ---------- 오늘 경기 예측 ----------
-    schedule = nba.load_schedule() if "NBA" in leagues else None
+    schedules = {"NBA": nba.load_schedule() if "NBA" in leagues else None,
+                 "KBL": kbl.load_schedule(mapper) if "KBL" in leagues else None}
     items = []
     for g in games:
         try:
@@ -117,8 +119,7 @@ def main():
                       "odds_home": g.odds_home, "odds_away": g.odds_away,
                       "note": g.time_note, "p_home": None})
     for it in items:
-        if it["league"] == "NBA":
-            fill_nba_time(it, schedule, now)
+        fill_time(it, schedules[it["league"]], now)
         if it["start_kst"] is None:
             it["note"] = (it["note"] + " 시작시간을 입력하세요(조합 제외)").strip()
     items.sort(key=lambda x: (x["start_kst"] or now, x["no"]))
