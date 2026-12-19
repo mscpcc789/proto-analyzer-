@@ -6,6 +6,7 @@ venv/
 data/nba/*.csv
 data/kbl/games_scraped.csv
 data/kbl/schedule.csv
+data/kbl/referees.csv
 models/*.joblib
 models/*.json
 output/*.csv

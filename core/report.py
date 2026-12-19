@@ -86,6 +86,8 @@ th,td{padding:8px 6px;text-align:right;border-top:1px solid var(--line);white-sp
 th:first-child,td:first-child{text-align:left}
 th{color:var(--sub);font-weight:600;border-top:none}
 .note{font-size:12px;color:var(--sub);margin-top:8px}
+.refs{font-size:12px;color:var(--sub);margin:-2px 0 4px}
+.refs b{color:var(--ink);font-weight:700}
 .alerts{margin-top:16px;background:var(--gold-soft);border:1px solid #f1dfb0;color:#7a5410;border-radius:12px;
 padding:12px 14px;font-size:13px}
 .alerts b{display:block;margin-bottom:4px}
@@ -162,7 +164,45 @@ def _combo_list(df, title, key):
     return f'<div class="card list"><div class="listhead">{title}</div>{"".join(rows)}</div>'
 
 
-def _matches(sel):
+def _ref_line(info):
+    if not info or not info.get("crew"):
+        return '<div class="refs">심판: 아직 발표 전 (발표 후 다시 실행하면 반영)</div>'
+    parts = []
+    for i, (name, st) in enumerate(info["ref_info"]):
+        label = "주심 " if i == 0 else ""
+        if st.get("경기수"):
+            parts.append(f'{label}<b>{escape(name)}</b>({st["경기수"]}경기, {st["다른심판대비"]:+.1f}점)')
+        else:
+            parts.append(f'{label}<b>{escape(name)}</b>(기록 없음)')
+    dev = info.get("ref_dev")
+    tail = f' → 심판진 총점 성향 <b>{dev:+.1f}점</b>' if dev is not None else ""
+    return f'<div class="refs">심판: {" · ".join(parts)}{tail}</div>'
+
+
+def _ref_table(refs):
+    rows = []
+    for info in (refs or {}).values():
+        if not info.get("crew"):
+            continue
+        name, st = info["ref_info"][0]
+        rows.append([f'{info["league"]} {info["home_kr"]} vs {info["away_kr"]}', name,
+                     st.get("경기수", 0),
+                     f'{st["평균총점"]:.1f}' if st.get("경기수") else "-",
+                     f'{st["다른심판대비"]:+.1f}' if st.get("경기수") else "-",
+                     _pct(st["오버비율"]) if st.get("경기수") else "-",
+                     f'{info["ref_dev"]:+.1f}' if info.get("ref_dev") is not None else "-"])
+    if not rows:
+        return ""
+    df = pd.DataFrame(rows, columns=["경기", "주심", "경기수", "평균 총점", "다른 심판 대비",
+                                     "오버 비율", "심판진 성향"])
+    return (f'<h2>오늘의 심판</h2><div class="card">{_table(df)}'
+            f'<div class="note">"다른 심판 대비" = 이 주심이 맡은 경기의 총점이 팀 전력으로 본 예상보다 '
+            f'다른 심판들에 비해 평균 몇 점 높았/낮았는지. "오버 비율" = 팀 기준 예상 총점보다 높게 나온 비율. '
+            f'KBL 백테스트에서는 심판 성향이 다음 경기 총점을 거의 예측하지 못해(상관 0.02) '
+            f'모델에는 넣지 않고 참고 정보로만 보여줍니다.</div></div>')
+
+
+def _matches(sel, refs=None):
     out = []
     status_name = {"후보": ("추천 후보", "ok"), "이미시작": ("이미 시작", ""),
                    "기간밖": ("기간 밖", ""), "시간없음": ("시간 없음", "")}
@@ -172,7 +212,8 @@ def _matches(sel):
         parts = [f'<div class="card match-card"><div class="mh"><div class="teams">'
                  f'<span class="badge {f["리그"]}">{f["리그"]}</span> {escape(f["홈"])} '
                  f'<span style="color:var(--sub);font-weight:500">vs</span> {escape(f["원정"])}</div>'
-                 f'<div class="when">{escape(f["시작(KST)"])} KST<span class="status {cls}">{st}</span></div></div>']
+                 f'<div class="when">{escape(f["시작(KST)"])} KST<span class="status {cls}">{st}</span></div></div>',
+                 _ref_line((refs or {}).get(f["game_key"]))]
         for _, m in g.groupby("sel_id", sort=False):
             h = m.iloc[0]
             line = "" if pd.isna(h["기준점"]) else f' {h["기준점"]:+g}' if h["종류"] == "핸디" else f' {h["기준점"]:g}'
@@ -228,7 +269,7 @@ def _alerts(warnings):
     return f'<div class="alerts"><b>⚠ 확인이 필요해요</b><ul>{items}</ul></div>'
 
 
-def render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings=()) -> str:
+def render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings=(), refs=None) -> str:
     day = f"{now.month}/{now.day}({WEEK[now.weekday()]})"
     perf_html = "".join(f'<h2>{escape(t)}</h2><div class="card">{_table(d)}</div>' for t, d in perf)
     return f"""<!DOCTYPE html>
@@ -244,7 +285,8 @@ def render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings=())
 <div class="grid2">{_combo_list(top_ev, "기대값 순", "ev")}{_combo_list(top_p, "적중확률 순", "p")}</div>
 <h2>경기별 분석</h2>
 <div class="legend">막대 = 모델 확률, <b></b> = 배당이 말하는 확률(1/배당). 막대가 선을 넘으면 초록색(가치).</div>
-{_matches(sel)}
+{_matches(sel, refs)}
+{_ref_table(refs)}
 {_models(model_info)}
 {perf_html}
 <footer>확률은 과거 경기 데이터로 만든 추정치이며 결과를 보장하지 않습니다. 두 경기는 서로 독립이라고 가정해

@@ -53,7 +53,8 @@ def _expect(it):
         return f"홈승 {it['p1'] * 100:.0f}%"
     if it["market"] == "핸디":
         return f"예상 점수차 {it['mu']:+.1f}"
-    return f"예상 총점 {it['mu']:.1f}"
+    ref = it.get("ref_dev")
+    return f"예상 총점 {it['mu']:.1f}" + (f" (심판 성향 {ref:+.1f})" if ref is not None else "")
 
 
 def analyze(items: list[dict], now: datetime) -> pd.DataFrame:
@@ -84,6 +85,7 @@ def analyze(items: list[dict], now: datetime) -> pd.DataFrame:
                 "엣지": None if p is None else p - implied, "EV": ev,
                 "가치경기": "" if ev is None else ("★가치" if ev > 0 else ""),
                 "예상": _expect(it), "상태": status, "비고": it.get("note", ""),
+                "주심": (it.get("crew") or [""])[0], "심판진": " / ".join(it.get("crew") or []),
             })
     return pd.DataFrame(rows)
 

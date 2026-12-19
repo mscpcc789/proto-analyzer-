@@ -97,6 +97,17 @@ def test_settle_and_probs():
     assert p_above(220, 15, 220) + p_below(220, 15, 220) < 1    # 정수 기준점: 같은 값 확률 제외
 
 
+def test_referee_tendency():
+    games = make(NBA_TEAMS, ["2025-26", "2026-27"], 8, 300)
+    refs = {gid: (["Hot Ref", "A", "B"] if i % 2 else ["Cold Ref", "A", "B"]) for i, gid in enumerate(games["game_id"])}
+    games.loc[games.index % 2 == 1, "home_pts"] += 10          # Hot Ref 경기만 총점 +10
+    fb = FeatureBuilder("NBA", refs)
+    fb.build(games)
+    assert fb.ref_summary("Hot Ref")["다른심판대비"] > 3 > -3 > fb.ref_summary("Cold Ref")["다른심판대비"]
+    assert fb.ref_dev(["Hot Ref", "A", "B"]) > 0 > fb.ref_dev(["Cold Ref", "A", "B"])
+    assert fb.ref_dev([]) == 0 and fb.ref_summary("없는심판") == {"경기수": 0}
+
+
 def test_model_pipeline():
     games = make(NBA_TEAMS, ["2024-25", "2025-26", "2026-27"], 8, 600)
     table = FeatureBuilder("NBA").build(games)

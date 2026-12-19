@@ -33,6 +33,20 @@ MARGIN_FEATURES = FEATURES
 #   rel_season / rel_l10 = 양 팀 (득점+실점) 합 - 리그 평균의 4배  (시즌 / 최근 10경기)
 # 시즌마다 리그 전체 득점이 크게 바뀌어도(예: KBL 156→168점) 치우치지 않게 하기 위함.
 TOTAL_FEATURES = ["rel_season", "rel_l10", "home_b2b", "away_b2b", "rest_sum"]
+if config.REF_IN_MODEL:
+    TOTAL_FEATURES = TOTAL_FEATURES + ["ref_dev"]
+# ref_dev: 오늘 심판들이 맡았던 과거 경기에서 총점이 '팀 기준 예상 총점'보다 평균 몇 점 높았/낮았는지
+#          (경기 수가 적으면 0 쪽으로 축소). 심판 정보가 없으면 0.
+REF_SHRINK = 15.0     # 심판 1명당 이 정도 경기 수가 쌓여야 성향을 절반쯤 믿는다
+
+
+@dataclass
+class RefState:
+    n: int = 0
+    dev_sum: float = 0.0     # (실제 총점 - 팀 기준 예상 총점) 합
+    total_sum: float = 0.0
+    overs: int = 0           # 팀 기준 예상보다 높게 나온 경기 수
+
 
 
 @dataclass
@@ -58,8 +72,12 @@ def _shrunk_pct(w, n, k=4.0):
 
 
 class FeatureBuilder:
-    def __init__(self, league: str):
+    def __init__(self, league: str, game_refs: dict | None = None):
+        """game_refs: {game_id: [주심, 부심1, 부심2]} (없으면 심판 피처는 0)"""
         cfg = config.LEAGUES[league]
+        self.game_refs = game_refs or {}
+        self.refs: dict[str, RefState] = {}
+        self.ref_all = RefState()   # 심판 정보가 있는 모든 경기 (기준선)
         self.league = league
         self.k = cfg["elo_k"]
         self.hfa = cfg["elo_home_adv"]
@@ -107,7 +125,41 @@ class FeatureBuilder:
         return 1.0 / (1.0 + 10 ** (-(h + self.hfa - a) / 400.0))
 
     # ---- 피처 ------------------------------------------------------------
-    def features_for(self, home: str, away: str, d: date, season: str) -> dict:
+    # ---- 심판 ------------------------------------------------------------
+    def ref_dev(self, crew) -> float:
+        """심판진의 총점 성향(점). 주심은 2배 가중."""
+        crew = [c for c in (crew or []) if c]
+        if not crew:
+            return 0.0
+        w = [2.0] + [1.0] * (len(crew) - 1)
+        base = self.ref_all.dev_sum / self.ref_all.n if self.ref_all.n else 0.0
+        devs = [((self.refs[c].dev_sum - base * self.refs[c].n) / (self.refs[c].n + REF_SHRINK))
+                if c in self.refs else 0.0 for c in crew]
+        return float(np.dot(w, devs) / sum(w))
+
+    def ref_summary(self, name: str) -> dict:
+        r = self.refs.get(name)
+        if not r or not r.n:
+            return {"경기수": 0}
+        base = self.ref_all.dev_sum / self.ref_all.n if self.ref_all.n else 0.0
+        return {"경기수": r.n, "평균총점": r.total_sum / r.n,
+                "다른심판대비": r.dev_sum / r.n - base,          # + 면 총점이 더 높게 나오는 편
+                "오버비율": r.overs / r.n,                        # 팀 기준 예상 총점보다 높았던 비율
+                "성향(축소)": (r.dev_sum - base * r.n) / (r.n + REF_SHRINK)}
+
+    def _update_refs(self, crew, total, naive):
+        crew = [c for c in (crew or []) if c]
+        if crew:
+            self.ref_all.n += 1
+            self.ref_all.dev_sum += total - naive
+        for c in crew:
+            st = self.refs.setdefault(c, RefState())
+            st.n += 1
+            st.dev_sum += total - naive
+            st.total_sum += total
+            st.overs += int(total > naive)
+
+    def features_for(self, home: str, away: str, d: date, season: str, crew=None) -> dict:
         h = self._team(home, season)
         a = self._team(away, season)
         h_rest, h_b2b = self._rest(h, d)
@@ -123,6 +175,8 @@ class FeatureBuilder:
             "rel_season": h_pf + h_pa + a_pf + a_pa - 4 * lg,
             "rel_l10": p10(h, 2) + p10(h, 3) + p10(a, 2) + p10(a, 3) - 4 * lg,
             "lg_avg": lg,
+            "naive_total": (h_pf + h_pa + a_pf + a_pa) / 2,   # 팀 득실만으로 본 예상 총점
+            "ref_dev": self.ref_dev(crew),
             "rest_sum": h_rest + a_rest,
             "elo_diff": h.elo + self.hfa - a.elo,
             "l10_diff": l10(h) - l10(a),
@@ -169,7 +223,8 @@ class FeatureBuilder:
         rows = []
         for r in g.itertuples(index=False):
             d = pd.Timestamp(r.date).date()
-            f = self.features_for(r.home, r.away, d, r.season)
+            crew = self.game_refs.get(str(r.game_id))
+            f = self.features_for(r.home, r.away, d, r.season, crew)
             f["elo_prob"] = self.elo_prob(r.home, r.away)
             f["min_hist"] = min(self.teams[r.home].total_n, self.teams[r.away].total_n)
             f.update(game_id=r.game_id, season=r.season, date=r.date, home=r.home,
@@ -177,6 +232,7 @@ class FeatureBuilder:
                      margin=r.home_pts - r.away_pts, total=r.home_pts + r.away_pts,
                      total_dev=r.home_pts + r.away_pts - 2 * f["lg_avg"])
             rows.append(f)
+            self._update_refs(crew, r.home_pts + r.away_pts, f["naive_total"])
             self.update(r.home, r.away, d, r.season, r.home_pts, r.away_pts)
         return pd.DataFrame(rows)
 

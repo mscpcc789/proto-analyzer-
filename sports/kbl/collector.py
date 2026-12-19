@@ -104,6 +104,47 @@ def _scrape_kbl(log) -> pd.DataFrame | None:
     return new
 
 
+REFS = DIR / "referees.csv"
+
+
+def _fetch_judges(gmkey: str) -> list[str] | None:
+    """경기 1개의 심판 [주심, 부심1, 부심2]. 아직 배정 전이면 None."""
+    r = requests.get(f"https://api.kbl.or.kr/match/{gmkey}", headers=HEADERS, timeout=config.KBL_TIMEOUT)
+    r.raise_for_status()
+    j = ((r.json() or {}).get("game") or {}).get("judges")
+    if not j or not (j.get("main") or {}).get("name"):
+        return None
+    return [j["main"]["name"]] + [x.get("name", "") for x in (j.get("sub") or [])][:2]
+
+
+def load_referees(game_ids, update: bool = True, log=print) -> pd.DataFrame:
+    """경기별 심판 표 (game_id, chief, ref2, ref3). data/kbl/referees.csv 에 캐시.
+    끝난 경기는 한 번만 받고, 아직 배정 전(None)인 경기는 저장하지 않아 다음 실행 때 다시 확인한다."""
+    cols = ["game_id", "chief", "ref2", "ref3"]
+    old = pd.read_csv(REFS, dtype=str).fillna("") if REFS.exists() else pd.DataFrame(columns=cols)
+    have = set(old["game_id"])
+    todo = [g for g in dict.fromkeys(game_ids) if g and g not in have and str(g).startswith("S")]
+    rows = []
+    if update and todo:
+        log(f"  KBL 심판 정보 {len(todo)}경기 확인 중...")
+        fails = 0
+        for gid in todo:
+            try:
+                crew = _fetch_judges(gid)
+            except Exception:
+                fails += 1
+                if fails >= 5:
+                    log("  KBL 심판 정보 수집이 계속 실패해 중단합니다(다음 실행 때 이어서).")
+                    break
+                continue
+            if crew:
+                rows.append(dict(zip(cols, [gid] + (crew + ["", ""])[:3])))
+    if rows:
+        old = pd.concat([old, pd.DataFrame(rows)], ignore_index=True)
+        old.to_csv(REFS, index=False)
+    return old
+
+
 def load_schedule(mapper: TeamMapper | None = None) -> pd.DataFrame | None:
     """KBL 예정 경기 (시작시각 KST). today.txt 의 KBL 시간 보정/검증용."""
     path = DIR / "schedule.csv"

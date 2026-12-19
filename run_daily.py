@@ -14,10 +14,11 @@ import pandas as pd
 
 import config
 from core import display, history, model, report
-from core.analysis import analyze, window
+from core.analysis import analyze, match_key, window
 from core.combos import build_combos, headline, top_combos
 from core.features import FeatureBuilder, season_of
 from core.proto_input import read_today
+from core.referee_input import read_manual
 from core.team_map import TeamMapper
 from sports.kbl import collector as kbl
 from sports.nba import collector as nba
@@ -55,6 +56,38 @@ def fill_time(item, schedule, now):
         item["note"] = (item["note"] + f" ⚠공식일정 {official:%m-%d %H:%M} KST").strip()
 
 
+def load_league_refs(lg, df, today_crews, mapper, update=True):
+    """과거 경기 심판 {game_id: [주심, 부심, 부심]} 을 돌려주고, 오늘 배정을 today_crews 에 채운다
+    (직접 입력한 경기는 덮어쓰지 않음)."""
+    try:
+        if lg == "KBL":
+            sched = kbl.load_schedule(mapper)
+            soon = []
+            if sched is not None:
+                now = datetime.now(config.KST)
+                soon_df = sched[(sched["start_kst"] > now - timedelta(hours=3))
+                                & (sched["start_kst"] < now + timedelta(days=2))]
+                soon = list(soon_df["game_id"])
+            refs = kbl.load_referees(list(df["game_id"]) + soon, update=update)
+            by_id = {r.game_id: [r.chief, r.ref2, r.ref3] for r in refs.itertuples()}
+            if sched is not None:
+                for r in sched.itertuples():
+                    if r.game_id in by_id:
+                        today_crews.setdefault(("KBL", r.home, r.away), by_id[r.game_id])
+        else:
+            refs = nba.load_referees(df["game_id"], update=update, max_new=config.NBA_REF_MAX_PER_RUN)
+            by_id = {r.game_id: [r.chief, r.ref2, r.ref3] for r in refs.itertuples()}
+            if update:
+                for (h, a), crew in nba.fetch_today_assignments().items():
+                    today_crews.setdefault(("NBA", h, a), crew)
+        n = sum(1 for g in df["game_id"] if str(g) in by_id)
+        print(f"  심판 기록: {n}/{len(df)}경기")
+        return by_id
+    except Exception as e:
+        print(f"  심판 정보 수집 실패(무시하고 진행): {type(e).__name__}: {str(e)[:80]}")
+        return {}
+
+
 def main():
     args = parse_args()
     now = (datetime.strptime(args.now, "%Y-%m-%d %H:%M").replace(tzinfo=config.KST)
@@ -77,6 +110,7 @@ def main():
 
     # ---------- 데이터 + 모델 ----------
     data, builders, models, score_models, model_info = {}, {}, {}, {}, {}
+    today_crews = read_manual(mapper)   # (리그, 홈, 원정) -> [주심, 부심, 부심]  직접 입력이 최우선
     for lg in leagues:
         print(f"\n[{lg}] 데이터 준비")
         df = COLLECTORS[lg].load_games(update=not args.no_fetch)
@@ -92,7 +126,8 @@ def main():
         if gap > 4 and now.month in (10, 11, 12, 1, 2, 3, 4) and any(g.league == lg for g in games):
             warnings.append(f"{lg} 데이터가 {gap}일 전 경기({last})까지만 있습니다. 최신 결과가 반영되지 않았을 수 있어요.")
         print(f"  총 {len(df)}경기, 시즌: {', '.join(sorted(df['season'].unique()))}, 마지막 경기일 {df['date'].max()}")
-        fb = FeatureBuilder(lg)
+        game_refs = load_league_refs(lg, df, today_crews, mapper, update=not args.no_fetch)
+        fb = FeatureBuilder(lg, game_refs)
         table = fb.build(df)
         v = model.validate(table)
         if "error" in v:
@@ -155,8 +190,13 @@ def main():
         fb = builders[lg]
         d = (it["start_kst"] or now).astimezone(config.LEAGUES[lg]["local_tz"]).date()
         fk = (lg, it["home"], it["away"], d)
+        crew = today_crews.get((lg, it["home"], it["away"]))
+        it["crew"] = crew or []
+        it["ref_info"] = [(c, fb.ref_summary(c)) for c in it["crew"]]
+        known = [c for c in it["crew"] if fb.ref_summary(c).get("경기수")]
+        it["ref_dev"] = fb.ref_dev(crew) if known else None   # 과거 기록 있는 심판이 없으면 표시 안 함
         if fk not in feats:
-            feats[fk] = fb.features_for(it["home"], it["away"], d, season_of(lg, d))
+            feats[fk] = fb.features_for(it["home"], it["away"], d, season_of(lg, d), crew)
             for t in (it["home"], it["away"]):   # 같은 팀이 이틀 연속 나오면 다음 경기를 연전으로 인식
                 st = fb.teams[t]
                 if st.last_date is None or d > st.last_date:
@@ -195,6 +235,19 @@ def main():
                         "내확률", "배당", "배당확률", "엣지", "EV", "가치경기", "상태", "비고"]],
                   "선택지별 분석 (승패: 승=홈승/패=원정승, 핸디: 홈팀 기준, 언오바: 총점)")
 
+    ref_rows = []
+    for it in {match_key(i): i for i in items}.values():
+        if it.get("crew"):
+            name, st = it["ref_info"][0]
+            ref_rows.append({"경기": f"[{it['league']}] {it['home_kr']} vs {it['away_kr']}", "주심": name,
+                             "경기수": st.get("경기수", 0),
+                             "다른심판대비": round(st["다른심판대비"], 1) if st.get("경기수") else None,
+                             "오버비율": display.fmt_pct(st.get("오버비율")) if st.get("경기수") else "",
+                             "심판진성향": round(it["ref_dev"], 1) if it.get("ref_dev") is not None else None,
+                             "심판진": " / ".join(it["crew"])})
+    if ref_rows:
+        display.table(pd.DataFrame(ref_rows), "오늘의 심판 (총점 성향은 참고용)")
+
     # ---------- 2폴더 조합 ----------
     combos, mode = build_combos(sel)
     print(f"\n조합 방식: {mode}  (후보 조합 {len(combos)}개)")
@@ -224,7 +277,8 @@ def main():
     perf = history.report()
     for title, df in perf:
         display.table(df, title)
-    html = report.render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings)
+    refs = {match_key(it): it for it in items}
+    html = report.render(now, w0, w1, sel, top_ev, top_p, mode, model_info, perf, warnings, refs)
     for name in (f"{stamp}.html", "latest.html"):
         (config.OUTPUT_DIR / name).write_text(html, encoding="utf-8")
     lines = headline(top_ev, top_p, now)
